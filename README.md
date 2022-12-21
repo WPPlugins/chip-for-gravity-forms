@@ -1,10 +1,14 @@
+<img src="./assets/logo.svg" alt="drawing" width="50"/>
+
 # CHIP for Gravity Forms
+[![WP compatibility](https://plugintests.com/plugins/wporg/chip-for-gravity-forms/wp-badge.svg)](https://plugintests.com/plugins/wporg/chip-for-gravity-forms/latest)
+[![PHP compatibility](https://plugintests.com/plugins/wporg/chip-for-gravity-forms/php-badge.svg)](https://plugintests.com/plugins/wporg/chip-for-gravity-forms/latest)
 
 This module adds CHIP payment method option to your Gravity Forms.
 
 ## Installation
 
-* [Download zip file of Gravity Forms plugin.](https://github.com/CHIPAsia/chip-for-gravity-forms/archive/master.zip)
+* [Download zip file of Gravity Forms plugin.](https://github.com/CHIPAsia/chip-for-gravity-forms/archive/refs/heads/main.zip)
 * Log in to your Wordpress admin panel and go: **Plugins** -> **Add New**
 * Select **Upload Plugin**, choose zip file you downloaded in step 1 and press **Install Now**
 * Activate plugin

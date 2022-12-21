@@ -1,20 +1,20 @@
 === CHIP for Gravity Forms ===
 Contributors: chipasia, wanzulnet
-Tags: chip, cash, card, coin
+Tags: chip
 Requires at least: 4.7
 Tested up to: 6.2
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 Requires PHP: 7.1
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
-CHIP - Cash, Card and Coin Handling Integrated Platform. Securely accept payment with CHIP for Gravity Forms.
+CHIP - Better Payment & Business Solutions. Securely accept payment with CHIP for Gravity Forms.
 
 == Description ==
 
 This is a CHIP plugin for Gravity Forms.
 
-CHIP allows you to securely sell your products and get paid with Cash, Card and Coin.
+CHIP is a payment and business solutions platform that allow you to securely sell your products and get paid via multiple local and international payment methods.
 
 == Screenshots ==
 * Fill up the form with Brand ID and Secret Key on Global Configuration.
@@ -24,6 +24,9 @@ CHIP allows you to securely sell your products and get paid with Cash, Card and 
 * Confirmation page after successful payment.
 
 == Changelog ==
+
+= 1.0.2 - 2022-12-15 =
+* Added - Feature for setting reference value.
 
 = 1.0.1 - 2022-11-20 =
 * Add - Note when payment is made using test mode.
@@ -55,9 +58,6 @@ WordPress codex contains [instructions on how to do this here](http://codex.word
 
 Automatic updates should work like a charm; as always though, ensure you backup your site just in case.
 
-If on the off-chance you do encounter issues with the shop/category pages after an update you simply need to flush the permalinks by going to WordPress > Settings > Permalinks and hitting 'save'. That should return things to normal.
-
-
 == Frequently Asked Questions ==
 
 = Where is the Brand ID and Secret Key located? =
@@ -74,7 +74,7 @@ You can visit our [API documentation](https://developer.chip-in.asia/) for your 
 
 = What CHIP API services used in this plugin? =
 
-This plugin rely on CHIP AP ([WC_CHIP_ROOT_URL](https://gate.chip-in.asia)) as follows:
+This plugin rely on CHIP API ([GF_CHIP_ROOT_URL](https://gate.chip-in.asia)) as follows:
 
   - **/purchases/**
     - This is for accepting payment
