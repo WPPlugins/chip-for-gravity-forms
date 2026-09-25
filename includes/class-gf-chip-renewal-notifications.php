@@ -104,6 +104,53 @@ class GF_Chip_Renewal_Notifications {
 	}
 
 	/**
+	 * Whether Gravity Forms will send a notification for this event itself.
+	 *
+	 * The built-in email is a fallback, so it stands down when the merchant has
+	 * built their own — otherwise one failed payment produces two emails.
+	 *
+	 * Mirrors what Gravity Forms does before sending, rather than just counting
+	 * configured notifications. Both gates matter:
+	 *
+	 *  - `isActive`. A notification the merchant has switched off is not a
+	 *    reason to stay silent. `GFCommon::get_notifications()` does NOT filter
+	 *    on this, so reading it and stopping there would send the customer
+	 *    nothing at all when the merchant had merely parked their own.
+	 *  - conditional logic. A notification that will not pass its conditions
+	 *    never sends, so the fallback must still cover that entry. Core's own
+	 *    evaluator is called, not a reimplementation: it returns true when a
+	 *    notification carries no conditions.
+	 *
+	 * @param string $event The event about to be dispatched.
+	 * @param array  $form  The form the notification would be read from.
+	 * @param array  $entry The entry, for conditional logic.
+	 * @return bool
+	 */
+	public static function has_active_notification( $event, $form, $entry ) {
+		if ( ! is_array( $form ) ) {
+			return false;
+		}
+
+		foreach ( (array) rgar( $form, 'notifications' ) as $notification ) {
+			if ( (string) rgar( $notification, 'event' ) !== (string) $event ) {
+				continue;
+			}
+
+			if ( isset( $notification['isActive'] ) && ! $notification['isActive'] ) {
+				continue;
+			}
+
+			if ( ! GFCommon::evaluate_conditional_logic( rgar( $notification, 'conditionalLogic' ), $form, $entry ) ) {
+				continue;
+			}
+
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
 	 * The subject line for the fallback dunning email.
 	 *
 	 * @param string $site_name Site name.
@@ -307,11 +354,17 @@ class GF_Chip_Renewal_Notifications {
 	 * that can be updated — emailing a link to a cancelled subscription would
 	 * send the customer somewhere that tells them there is nothing to do.
 	 *
+	 * Stands down when the merchant has configured a Gravity Forms notification
+	 * that will fire for this event: two emails about one failed payment is
+	 * worse than none, and the merchant's own design wins. The stand-down is
+	 * skipped for an explicit send ($force), because an operator pressing
+	 * "Send update-card link" is asking for this email deliberately.
+	 *
 	 * @param int   $entry_id      Entry id.
 	 * @param int   $attempt_index Current attempt index.
 	 * @param bool  $force         Send even if already dunned for this attempt.
 	 * @param array $extra         Optional currency/amount overrides.
-	 * @return bool
+	 * @return bool Whether an email was sent.
 	 */
 	public static function maybe_send_dunning_email( $entry_id, $attempt_index, $force = false, $extra = array() ) {
 		$entry = GFAPI::get_entry( $entry_id );
@@ -323,6 +376,13 @@ class GF_Chip_Renewal_Notifications {
 		$entry = GF_Chip_Card_Update::hydrate( $entry );
 
 		if ( ! GF_Chip_Card_Update::can_offer_link( $entry ) ) {
+			return false;
+		}
+
+		// The merchant's notification takes priority over the built-in email.
+		// Checked before a link is issued, so a suppressed send leaves no
+		// trace behind it either.
+		if ( ! $force && self::has_active_notification( self::EVENT_FAILED, GFAPI::get_form( rgar( $entry, 'form_id' ) ), $entry ) ) {
 			return false;
 		}
 
@@ -387,18 +447,24 @@ class GF_Chip_Renewal_Notifications {
 
 		check_admin_referer( 'chip_send_card_update_' . $entry_id );
 
-		if ( ! current_user_can( GF_Chip_Subscriptions_Page::capability() ) ) {
+		if ( ! GF_Chip_Subscriptions_Page::current_user_can_manage() ) {
 			wp_die( esc_html__( 'You are not allowed to do that.', 'chip-for-gravity-forms' ) );
 		}
 
-		if ( ! self::maybe_send_dunning_email( $entry_id, 0, true ) ) {
+		// The outcome is reported, never assumed. The button previously
+		// redirected with &sent=<id> regardless of whether the mail left, so a
+		// refused recipient or a refused send looked exactly like a success.
+		$sent = self::maybe_send_dunning_email( $entry_id, 0, true );
+
+		if ( ! $sent ) {
 			GF_Chip::get_instance()->log_debug( __METHOD__ . '(): could not send for entry #' . $entry_id );
 		}
 
 		$redirect = add_query_arg(
 			array(
-				'page' => GF_Chip_Subscriptions_Page::slug(),
-				'sent' => $entry_id,
+				'page'     => GF_Chip_Subscriptions_Page::slug(),
+				'sent'     => $sent ? $entry_id : 0,
+				'sendfail' => $sent ? 0 : 1,
 			),
 			admin_url( 'admin.php' )
 		);
@@ -454,7 +520,7 @@ class GF_Chip_Renewal_Notifications {
 
 		check_admin_referer( 'chip_retry_renewal_' . $entry_id );
 
-		if ( ! current_user_can( GF_Chip_Subscriptions_Page::capability() ) ) {
+		if ( ! GF_Chip_Subscriptions_Page::current_user_can_manage() ) {
 			wp_die( esc_html__( 'You are not allowed to do that.', 'chip-for-gravity-forms' ) );
 		}
 
@@ -487,18 +553,249 @@ class GF_Chip_Renewal_Notifications {
 		// Force: an operator pressed Retry, so an on-hold subscription may be
 		// attempted. The attempt is still counted by the charge path.
 		$result = $addon->charge_renewal( $entry, true );
+		$status = is_array( $result ) ? (string) $result['status'] : 'failed';
 
-		wp_safe_redirect(
-			add_query_arg(
+		$args = array(
+			'page'     => GF_Chip_Subscriptions_Page::slug(),
+			'retry'    => $status,
+			'entry_id' => $entry_id,
+		);
+
+		// A skip is not one situation. Carry the reason so the notice can name
+		// it instead of listing every possibility and leaving the operator to
+		// work out which one applies.
+		if ( 'skipped' === $status ) {
+			$reason = GF_Chip_Renewals::blocking_reason( $entry, gmdate( 'Y-m-d H:i:s' ), true );
+
+			if ( null !== $reason ) {
+				$args['reason'] = $reason;
+			}
+		}
+
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	/**
+	 * Handles the admin "Charge now" action.
+	 *
+	 * Two steps on purpose. This collects money immediately from a card the
+	 * customer already handed over, outside their billing schedule, so the
+	 * request that arrives here only ASKS: it shows what will be charged and
+	 * waits for a second, explicit confirmation. A stray click, a browser
+	 * prefetch or an impatient double-click cannot charge anyone.
+	 *
+	 * The confirmation carries its own nonce, so a replayed confirmation from
+	 * an earlier visit is rejected rather than charging a second time.
+	 *
+	 * @return void
+	 */
+	public static function handle_admin_charge_now() {
+		$entry_id = isset( $_GET['entry_id'] ) ? absint( wp_unslash( $_GET['entry_id'] ) ) : 0;
+
+		if ( $entry_id <= 0 ) {
+			wp_die( esc_html__( 'Missing entry.', 'chip-for-gravity-forms' ) );
+		}
+
+		check_admin_referer( 'chip_charge_now_' . $entry_id );
+
+		if ( ! GF_Chip_Subscriptions_Page::current_user_can_manage() ) {
+			wp_die( esc_html__( 'You are not allowed to do that.', 'chip-for-gravity-forms' ) );
+		}
+
+		$entry = GFAPI::get_entry( $entry_id );
+
+		if ( ! is_array( $entry ) ) {
+			wp_die( esc_html__( 'Entry not found.', 'chip-for-gravity-forms' ) );
+		}
+
+		$entry = GF_Chip_Card_Update::hydrate( $entry );
+		$now   = gmdate( 'Y-m-d H:i:s' );
+
+		if ( ! GF_Chip_Subscriptions_Page::can_charge_now( $entry, $now ) ) {
+			self::redirect(
 				array(
 					'page'     => GF_Chip_Subscriptions_Page::slug(),
-					'retry'    => is_array( $result ) ? $result['status'] : 'failed',
+					'charge'   => 'refused',
+					'entry_id' => $entry_id,
+				)
+			);
+		}
+
+		self::render_charge_confirmation( $entry, $now );
+	}
+
+	/**
+	 * Asks the operator to confirm an early charge.
+	 *
+	 * Everything the operator needs in order to judge the decision is on this
+	 * screen: which subscription, how much, and when it would otherwise have
+	 * been collected. Rendered as a plain form POST so the confirmation is a
+	 * deliberate submission rather than a URL that a prefetcher can follow.
+	 *
+	 * @param array  $entry Entry with chip_sub_* meta flattened in.
+	 * @param string $now   Current UTC time.
+	 * @return void
+	 */
+	private static function render_charge_confirmation( $entry, $now ) {
+		unset( $now );
+
+		$entry_id = absint( rgar( $entry, 'id' ) );
+		$amount   = self::charge_now_amount_cents( $entry );
+		$currency = (string) rgar( $entry, 'currency', 'MYR' );
+		$form     = GFAPI::get_form( rgar( $entry, 'form_id' ) );
+		$next     = (string) rgar( $entry, 'chip_sub_next_payment' );
+
+		$confirm_url = wp_nonce_url(
+			add_query_arg(
+				array(
+					'action'   => 'chip_charge_now_confirm',
 					'entry_id' => $entry_id,
 				),
-				admin_url( 'admin.php' )
+				admin_url( 'admin-post.php' )
+			),
+			'chip_charge_now_confirm_' . $entry_id
+		);
+
+		wp_die(
+			wp_kses_post(
+				sprintf(
+					'<p>%1$s</p><p><strong>%2$s</strong></p><p>%3$s</p>',
+					esc_html(
+						sprintf(
+							/* translators: 1: entry id, 2: form title. */
+							__( 'Charge subscription #%1$d (%2$s) now?', 'chip-for-gravity-forms' ),
+							$entry_id,
+							is_array( $form ) ? (string) rgar( $form, 'title' ) : ''
+						)
+					),
+					esc_html(
+						$amount > 0
+							? sprintf(
+								/* translators: %s: formatted amount. */
+								__( 'This will charge the saved card %s immediately.', 'chip-for-gravity-forms' ),
+								GF_Chip_Card_Update_Page::format_amount( $amount, $currency )
+							)
+							: __( 'The amount could not be resolved, so the charge will be refused.', 'chip-for-gravity-forms' )
+					),
+					esc_html(
+						'' !== $next
+							? sprintf(
+								/* translators: %s: scheduled date. */
+								__( 'It was scheduled for %s. Charging now does NOT move that date.', 'chip-for-gravity-forms' ),
+								$next
+							)
+							: ''
+					)
+				)
+			),
+			esc_html__( 'Confirm early charge', 'chip-for-gravity-forms' ),
+			array(
+				'response'  => 200,
+				'back_link' => true,
+				'link_url'  => esc_url( $confirm_url ),
+				'link_text' => esc_html__( 'Yes, charge now', 'chip-for-gravity-forms' ),
 			)
 		);
+	}
+
+	/**
+	 * The amount an early charge would collect, in cents.
+	 *
+	 * The same resolution the renewal itself uses, so what the confirmation
+	 * screen promises is what the charge attempts.
+	 *
+	 * @param array $entry Entry with chip_sub_* meta flattened in.
+	 * @return int
+	 */
+	private static function charge_now_amount_cents( $entry ) {
+		return (int) GF_Chip::resolve_renewal_amount_cents( $entry );
+	}
+
+	/**
+	 * Carries out a confirmed early charge.
+	 *
+	 * @return void
+	 */
+	public static function handle_admin_charge_now_confirm() {
+		$entry_id = isset( $_GET['entry_id'] ) ? absint( wp_unslash( $_GET['entry_id'] ) ) : 0;
+
+		if ( $entry_id <= 0 ) {
+			wp_die( esc_html__( 'Missing entry.', 'chip-for-gravity-forms' ) );
+		}
+
+		check_admin_referer( 'chip_charge_now_confirm_' . $entry_id );
+
+		if ( ! GF_Chip_Subscriptions_Page::current_user_can_manage() ) {
+			wp_die( esc_html__( 'You are not allowed to do that.', 'chip-for-gravity-forms' ) );
+		}
+
+		$addon = GF_Chip::get_instance();
+		$entry = GFAPI::get_entry( $entry_id );
+
+		if ( ! is_array( $entry ) ) {
+			wp_die( esc_html__( 'Entry not found.', 'chip-for-gravity-forms' ) );
+		}
+
+		$entry = GF_Chip_Card_Update::hydrate( $entry );
+
+		// Re-checked at the moment of the charge, not trusted from the earlier
+		// screen: the window between asking and confirming is exactly when a
+		// second cron run could have collected this cycle already.
+		if ( ! GF_Chip_Subscriptions_Page::can_charge_now( $entry, gmdate( 'Y-m-d H:i:s' ) ) ) {
+			self::redirect(
+				array(
+					'page'     => GF_Chip_Subscriptions_Page::slug(),
+					'charge'   => 'refused',
+					'entry_id' => $entry_id,
+				)
+			);
+		}
+
+		// $any_time = true. This is the only caller allowed to set it.
+		$result = $addon->charge_renewal( $entry, false, true );
+
+		self::redirect(
+			array(
+				'page'     => GF_Chip_Subscriptions_Page::slug(),
+				'charge'   => is_array( $result ) ? (string) $result['status'] : 'failed',
+				'entry_id' => $entry_id,
+			)
+		);
+	}
+
+	/**
+	 * Redirects back to the subscriptions screen and stops.
+	 *
+	 * @param array $args Query args.
+	 * @return void
+	 */
+	private static function redirect( $args ) {
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
 		exit;
+	}
+
+	/**
+	 * URL that triggers an early charge for one subscription.
+	 *
+	 * Nonce-protected and capability-guarded in the handler. The URL only
+	 * ASKS: the charge itself requires a second, explicit confirmation, so a
+	 * stray click or a prefetch cannot move money.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return string
+	 */
+	public static function admin_charge_now_url( $entry_id ) {
+		return wp_nonce_url(
+			add_query_arg(
+				array(
+					'action'   => 'chip_charge_now',
+					'entry_id' => (int) $entry_id,
+				),
+				admin_url( 'admin-post.php' )
+			),
+			'chip_charge_now_' . (int) $entry_id
+		);
 	}
 
 	/**
